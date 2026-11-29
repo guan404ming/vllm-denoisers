@@ -94,7 +94,4 @@ Example: `0.34.2` = vLLM 0.34 + 2 vllm-denoisers patch releases
 
 We welcome and value any contributions and collaborations.
 Please check out the [Developer Guide](https://guan404ming.github.io/vllm-denoisers/contributor-guide/) for the runtime architecture, extension points, and testing.
-
-## Contact Us
-
 For technical questions and feature requests, please use GitHub [Issues](https://github.com/guan404ming/vllm-denoisers/issues).
