@@ -3,7 +3,7 @@ icon: model-org
 organization: dllm-hub
 ---
 
-# [![](../assets/orgs/dllm-hub.webp){ .org-avatar width="30" height="30" }](https://huggingface.co/collections/dllm-hub/tiny-a2d){ aria-label="Tiny-A2D models on Hugging Face" target="_blank" rel="noopener" } dLLM Tiny-A2D
+# [![](../assets/orgs/dllm-hub.webp){ .org-avatar width="30" height="30" }](https://huggingface.co/collections/dllm-hub/tiny-a2d){ aria-label="Tiny-A2D models on Hugging Face" target="_blank" rel="noopener" } Tiny-A2D
 
 [dllm-hub/Tiny-A2D](https://huggingface.co/collections/dllm-hub/tiny-a2d){ target="_blank" rel="noopener" }
 

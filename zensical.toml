@@ -14,7 +14,6 @@ nav = [
         { "Token-canvas models" = [
             "models/diffucoder.md",
             "models/diffusion-gemma.md",
-            "models/dllm-bd3lm.md",
             "models/dream.md",
             "models/fast-dllm-v2.md",
             "models/llada.md",
@@ -24,6 +23,7 @@ nav = [
             "models/sdar-trado.md",
             "models/sdllm.md",
             "models/stable-diffcoder.md",
+            "models/dllm-bd3lm.md",
             "models/trado.md",
         ] },
         { "Continuous-latent models" = ["models/nemotron-labs-sigma.md"] },
