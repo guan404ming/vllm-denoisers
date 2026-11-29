@@ -86,6 +86,10 @@ Follows [Semantic Versioning](https://semver.org/) with upstream tracking:
 
 Example: `0.34.2` = vLLM 0.34 + 2 vllm-denoisers patch releases
 
+## Papers
+
+- Efficient Diffusion Language Model Serving beyond Autoregressive Assumptions. NeurIPS 2026 Workshop on Diffusion Language Models (DiffuLM). [OpenReview](https://openreview.net/forum?id=468jKk8uHD) · [PDF](papers/efficient-dlm-serving-diffulm-2026.pdf)
+
 ## Contributing
 
 We welcome and value any contributions and collaborations.
