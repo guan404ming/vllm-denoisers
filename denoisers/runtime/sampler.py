@@ -12,7 +12,7 @@ from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.penalties import use_penalty
 
-from denoisers.canvas.speculate import pack, plan, settle
+from denoisers.canvas.speculate import describe, lengths, nodes, settle, shapes
 from denoisers.canvas.state import CanvasState
 from denoisers.canvas.transition import advance
 from denoisers.hooks import draft_tokens
@@ -108,7 +108,7 @@ class BlockDiffusionSampler(CanvasSampler):
         self.probe = probe
         max_num_reqs = state.canvas.shape[0]
         device = state.canvas.device
-        super().__init__(max_num_reqs, state.block_length, device)
+        super().__init__(max_num_reqs, state.block_length * state.ahead.shape[1], device)
         self._need = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         self._max_seq_len = None if prefix_caching else torch.empty_like(self._need)
         self._need_host = torch.zeros(max_num_reqs, dtype=torch.int32, pin_memory=True)
@@ -122,14 +122,13 @@ class BlockDiffusionSampler(CanvasSampler):
         self._cells = np.maximum(np.arange(state.block_length) - self.policy.shifted, 0)
         self._cells_gpu = torch.from_numpy(self._cells).to(device)
         self._mode_host = torch.zeros(max_num_reqs, dtype=torch.int32, pin_memory=True)
-        self._guess_need = torch.zeros_like(self._need)
-        self._guess_need_host = torch.zeros(max_num_reqs, dtype=torch.int32, pin_memory=True)
-        deep = state.ahead_step.shape
-        self._ahead_done_host = torch.zeros(deep, dtype=torch.bool, pin_memory=True)
-        self._ahead_need = torch.zeros(deep, dtype=torch.int32, device=device)
-        self._ahead_need_host = torch.zeros(deep, dtype=torch.int32, pin_memory=True)
-        self._gain = torch.zeros(2, 2 * deep[1] + 3, device=device)
-        self._gain_host = torch.zeros(2, 2 * deep[1] + 3, pin_memory=True)
+        levels, chains = state.ahead.shape[1], state.guess.shape[2]
+        self._width = self.req_states.draft_tokens.shape[1] // state.block_length
+        cells = (max_num_reqs, self._width)
+        self._cell_need = torch.zeros(cells, dtype=torch.int32, device=device)
+        self._cell_need_host = torch.zeros(cells, dtype=torch.int32, pin_memory=True)
+        self._stats = torch.zeros(levels + 1, 2 * chains + 2, device=device)
+        self._stats_host = torch.zeros(levels + 1, 2 * chains + 2, pin_memory=True)
         self._then, self._spent = 0.0, None
         self._replay = self._settle
         if speculate and device.type == "cuda":
@@ -214,8 +213,10 @@ class BlockDiffusionSampler(CanvasSampler):
             if self.speculative:
                 self.req_states.draft_tokens[slot, block:] = state.mask_id
                 self._mode_host[slot] = 0
-                self._ahead_done_host[slot] = False
-                self._ahead_need_host[slot] = block
+                self._cell_need[slot] = 0
+                self._cell_need[slot, 0] = block - shift
+                self._cell_need_host[slot] = 0
+                self._cell_need_host[slot, 0] = block - shift
             if self.kv is not None:
                 self.kv.reset(slot)
             self._stash.pop(slot, None)
@@ -334,7 +335,7 @@ class BlockDiffusionSampler(CanvasSampler):
             self.req_states.draft_tokens[slots, : state.block_length] = after.canvas
             if self.kv is not None:
                 self.kv.restore(slots)
-            sampled[rows] = row_sampled.to(sampled.dtype)
+            sampled[rows, : row_sampled.shape[1]] = row_sampled.to(sampled.dtype)
             num_sampled[rows] = row_num_sampled.to(num_sampled.dtype)
 
     def _apply(
@@ -390,7 +391,7 @@ class BlockDiffusionSampler(CanvasSampler):
             )
         else:
             self.req_states.draft_tokens[slots, :block] = after.canvas
-        sampled[rows] = row_sampled.to(sampled.dtype)
+        sampled[rows, : row_sampled.shape[1]] = row_sampled.to(sampled.dtype)
         num_sampled[rows] = row_num_sampled.to(num_sampled.dtype)
         if logprob_args is None:
             return []
@@ -475,107 +476,88 @@ class BlockDiffusionSampler(CanvasSampler):
     def _speculate(self, hidden, input_batch, rows_np, widths_np) -> None:
         state, policy = self.state, self.policy
         block, device = state.block_length, hidden.device
+        cells, levels = self._width, state.ahead.shape[1]
         slots_np = input_batch.idx_mapping_np[rows_np]
 
         def gpu(values):
             return async_tensor_h2d(values, device=device)
 
         n = len(rows_np)
-        mode = self._mode_host.numpy()[slots_np]
-        flags = plan(
-            mode,
-            self._commit_host.numpy()[slots_np],
-            self._ahead_done_host.numpy()[slots_np],
-            widths_np,
-            block,
-        )
-        groups = len(flags.groups)
-        sizes = [int(pick.sum()) for pick, _ in flags.groups]
-        owner = np.concatenate([np.where(pick)[0] for pick, _ in flags.groups])
-        group = np.repeat(np.arange(groups), sizes)
-        local = np.concatenate([local[pick] for pick, local in flags.groups])
+        counts = widths_np // block
+        codes = self._mode_host.numpy()[slots_np]
+        opened, shut = shapes(self._stats_host.numpy(), cells)
+        node = np.stack([nodes(int(code), cells, levels) for code in codes])
+        span = np.arange(cells)
+        commit = self._commit_host.numpy()[slots_np]
+        node &= (span < counts[:, None]) & ((codes > 0)[:, None] | (span == 0) | commit[:, None])
+        owner_np, cell_np = np.nonzero(node)
         starts = np.cumsum(widths_np) - widths_np
-        cells = np.minimum(
-            (starts[owner] + local * block)[:, None] + self._cells,
-            (starts + widths_np - 1)[owner][:, None],
+        spots = np.minimum(
+            (starts[owner_np] + cell_np * block)[:, None] + self._cells,
+            (starts + widths_np - 1)[owner_np][:, None],
         ).reshape(-1)
-        dest = ((group * n + owner)[:, None] * block + np.arange(block)).reshape(-1)
+        dest = ((owner_np * cells + cell_np)[:, None] * block + np.arange(block)).reshape(-1)
         ends = starts + np.minimum(widths_np, block) - 1
-        packed = np.concatenate([pack(flags), (widths_np // block)[None]])
-        parts = [rows_np, owner, np.repeat(owner, block), cells, dest, ends, packed.reshape(-1)]
-        rows, owner, spread, cells, dest, ends, packed = gpu(np.concatenate(parts)).tensor_split(
-            np.cumsum([len(part) for part in parts])[:-1].tolist()
-        )
-        packed = packed.view(-1, n)
-        picked = owner.split(sizes)
+        packed = np.concatenate([counts, np.full(n, opened), np.full(n, shut)])
+        parts = [rows_np, owner_np, cell_np, np.repeat(owner_np, block), spots, dest, ends, packed]
+        rows, owner, cell, spread, spots, dest, ends, packed = gpu(
+            np.concatenate(parts)
+        ).tensor_split(np.cumsum([len(part) for part in parts])[:-1].tolist())
+        packed = packed.view(3, n)
         slots = input_batch.idx_mapping[: input_batch.num_reqs][rows]
-        partial = (mode == 0) & (widths_np < block)
+        partial = (codes == 0) & (widths_np < block)
         if partial.any():
             state.truncate(slots[gpu(partial)], gpu(widths_np[partial].astype(np.int64)))
         expanded = slots[spread]
+        kept = slice(None)
         if not partial.any():
-            main, guess, ahead, *follow = picked
-            masked = torch.cat(
-                [
-                    state.canvas[slots[main]] == state.mask_id,
-                    state.guess[slots[guess]] == state.mask_id,
-                    torch.ones(len(ahead), block, dtype=torch.bool, device=device),
-                    *(
-                        state.ahead[slots[rows], level] == state.mask_id
-                        for level, rows in enumerate(follow)
-                    ),
-                ]
-            ).view(-1)
-            need, later = self._need_host.numpy()[slots_np], self._ahead_need_host.numpy()[slots_np]
-            (pick_main, _), (pick_guess, _), (pick_ahead, _), *pick_follow = flags.groups
-            count = int(
-                need[pick_main].sum()
-                + self._guess_need_host.numpy()[slots_np][pick_guess].sum()
-                + block * pick_ahead.sum()
-                + sum(later[pick, level].sum() for level, (pick, _) in enumerate(pick_follow))
-            )
-            keep = torch.argsort((~masked).to(torch.int8), stable=True)[:count]
-            cells, expanded = cells[keep], expanded[keep]
-        raw = self.compute_logits(hidden[torch.cat([cells, ends]) if policy.shifted else cells])
-        logits = self._process(raw[: len(cells)], expanded, slots_np)
-        kept = slice(None) if partial.any() else keep
-        spots = dest[kept]
+            drafts = self.req_states.draft_tokens[slots[owner]]
+            index = (cell * block).unsqueeze(1) + torch.arange(block, device=device)
+            masked = drafts.gather(1, index).view(-1) == state.mask_id
+            count = int(self._cell_need_host.numpy()[slots_np[owner_np], cell_np].sum())
+            kept = torch.argsort((~masked).to(torch.int8), stable=True)[:count]
+            spots, expanded = spots[kept], expanded[kept]
+        raw = self.compute_logits(hidden[torch.cat([spots, ends]) if policy.shifted else spots])
+        logits = self._process(raw[: len(spots)], expanded, slots_np)
+        places = dest[kept]
+        if policy.temperature > 0:
+            off, rank = describe(state.mode[slots], cells, levels)[:2]
+            ahead = state.ahead_step[slots].gather(1, (off - 1).clamp(min=0, max=levels - 1))
+            steps = torch.where(off > 0, ahead, state.step[slots].unsqueeze(1)) + rank
+            steps = torch.where((state.mode[slots] > 0).unsqueeze(1) | (off == 0), steps, 0)
+            salts = (state.salt[slots].unsqueeze(1) + off)[owner, cell]
+            steps = steps[owner, cell]
 
         def draw(ahead: int) -> tuple[torch.Tensor, torch.Tensor]:
             noise = None
             if policy.temperature > 0:
-                salt, step = state.salt[slots], state.step[slots]
-                main, guess, bet, *follow = picked
-                salts = [salt[main], salt[guess], salt[bet] + 1]
-                steps = [step[main], step[guess] + 1, torch.zeros_like(bet)]
-                for level, where in enumerate(follow):
-                    salts.append(salt[where] + level + 1)
-                    steps.append(state.ahead_step[slots[where], level])
-                noise = uniform(torch.cat(salts), torch.cat(steps) + ahead, block)
+                noise = uniform(salts, steps + ahead, block)
                 noise = noise[:, self._cells_gpu].reshape(-1)[kept]
             tokens, score = policy.score(logits, noise)
-            scores = torch.zeros(groups * n * block, device=device)
-            choices = torch.zeros(groups * n * block, dtype=torch.int64, device=device)
-            scores[spots], choices[spots] = score.float(), tokens
-            return scores.view(groups, n, block), choices.view(groups, n, block)
+            scores = torch.zeros(n * cells * block, device=device)
+            choices = torch.zeros(n * cells * block, dtype=torch.int64, device=device)
+            scores[places], choices[places] = score.float(), tokens
+            return scores.view(n, cells, block), choices.view(n, cells, block)
 
-        confidences, choices = draw(0)
-        later = draw(1) if policy.temperature > 0 else None
-        seed = policy.next_seed(raw[len(cells) :].unsqueeze(1)) if policy.shifted else None
-        self._replay(rows, slots, packed, confidences, choices, *(later or (None, None)), seed)
+        longest = 0
+        if policy.temperature > 0:
+            longest = int(lengths(torch.tensor([opened, shut]), levels)[1].max())
+        draws = [draw(ahead) for ahead in range(longest + 1)]
+        scores = torch.stack([d[0] for d in draws])
+        tokens = torch.stack([d[1] for d in draws])
+        seed = policy.next_seed(raw[len(spots) :].unsqueeze(1)) if policy.shifted else None
+        self._replay(rows, slots, packed, scores, tokens, seed)
 
-    def _settle(self, rows, slots, packed, confidences, choices, noise_scores, noise_choices, seed):
+    def _settle(self, rows, slots, packed, scores, tokens, seed):
         state = self.state
-        later = None if noise_scores is None else (noise_scores, noise_choices)
-        row_sampled, row_num_sampled, drafts, advanced = settle(
-            state, slots, packed[:-1], confidences, choices, self.policy, later, seed
+        row_sampled, row_num_sampled, drafts, _, stats = settle(
+            state, slots, packed, scores, tokens, self.policy, seed
         )
-        level = packed[-1]
-        self._gain[0].index_add_(0, level, advanced.float())
-        self._gain[1].index_add_(0, level, torch.ones_like(level, dtype=torch.float32))
+        self._stats += stats.sum(0)
         self._need[slots] = (state.canvas[slots] == state.mask_id).sum(1, dtype=torch.int32)
-        self._ahead_need[slots] = (state.ahead[slots] == state.mask_id).sum(2, dtype=torch.int32)
-        self._guess_need[slots] = (state.guess[slots] == state.mask_id).sum(1, dtype=torch.int32)
+        self._cell_need[slots] = (drafts.view(len(slots), self._width, -1) == state.mask_id).sum(
+            2, dtype=torch.int32
+        )
         drafts = drafts[:, : self.req_states.draft_tokens.shape[1]]
         self.req_states.draft_tokens[slots] = drafts.to(self.req_states.draft_tokens.dtype)
         self._sampled[rows] = row_sampled.to(self._sampled.dtype)
@@ -594,10 +576,10 @@ class BlockDiffusionSampler(CanvasSampler):
         full = not sparse or self.decoders.default.dense_scores or want_logprobs
         if self.speculative:
             self._spent = (len(rows_np), int(widths_np.sum()))
-            if widths.gains is None:
-                self._gain.zero_()
-                self._gain_host.zero_()
-                widths.gains = self._gain_host.numpy()
+            if widths.stats is None:
+                self._stats.zero_()
+                self._stats_host.zero_()
+                widths.stats = self._stats_host.numpy()
         if 2 * len(rows_np) * block > self._budget:
             self._budget = self._budget_tokens(device)
         per_chunk = max(1, self._budget // block)
@@ -621,12 +603,10 @@ class BlockDiffusionSampler(CanvasSampler):
         self._need_host.copy_(self._need, non_blocking=True)
         self._commit_host.copy_(self.state.committing, non_blocking=True)
         if self.speculative:
-            self._gain.mul_(DECAY)
-            self._gain_host.copy_(self._gain, non_blocking=True)
+            self._stats.mul_(DECAY)
+            self._stats_host.copy_(self._stats, non_blocking=True)
             self._mode_host.copy_(self.state.mode, non_blocking=True)
-            self._guess_need_host.copy_(self._guess_need, non_blocking=True)
-            self._ahead_done_host.copy_(self.state.ahead_done, non_blocking=True)
-            self._ahead_need_host.copy_(self._ahead_need, non_blocking=True)
+            self._cell_need_host.copy_(self._cell_need, non_blocking=True)
         if self.kv is not None:
             self.kv.sync()
         self._need_event.record()

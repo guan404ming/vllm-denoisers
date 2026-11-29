@@ -2,16 +2,10 @@ import collections
 
 from vllm.logger import init_logger
 
+from denoisers.canvas.speculate import gains
 from denoisers.scheduler import widths
 from denoisers.scheduler.aligned import AlignedAsyncScheduler, AlignedScheduler
-from denoisers.scheduler.widths import (
-    best_width,
-    bucket,
-    cost_at,
-    fit_costs,
-    gain_bound,
-    median_floor,
-)
+from denoisers.scheduler.widths import best_width, bucket, cost_at, fit_costs, median_floor
 
 logger = init_logger("vllm.denoisers")
 
@@ -39,27 +33,25 @@ class ElasticScheduler(AlignedScheduler):
         self.costs = fit_costs(config.speculate_costs)
         self.gains = tuple(range(1, vllm_config.diffusion_config.canvas_length // self.block + 1))
         self.excess: dict[tuple[int, int], collections.deque] = {}
-        widths.gains = None
+        self.factor: dict[tuple[int, int], float] = {}
+        widths.stats = None
         widths.periods.clear()
         self.dynamic_sd_lookup = self
 
     def cost(self, size: int, rows: int) -> float:
-        seen = self.excess.get((rows // (size * self.block), bucket(rows)), ())
-        return cost_at(self.costs, rows) * (median_floor(seen) if len(seen) >= 3 else 1.0)
+        key = (rows // (size * self.block), bucket(rows))
+        return cost_at(self.costs, rows) * self.factor.get(key, 1.0)
 
     def __getitem__(self, size: int) -> int:
         while widths.periods:
             count, rows, seconds = widths.periods.popleft()
             key = (rows // (count * self.block), bucket(rows))
-            self.excess.setdefault(key, collections.deque(maxlen=WINDOW)).append(
-                1000 * seconds / cost_at(self.costs, rows)
-            )
-        if widths.gains is not None:
-            advance, forwards = widths.gains
-            self.gains = tuple(
-                gain_bound(float(advance[w]), float(forwards[w]), w)
-                for w in range(1, len(self.gains) + 1)
-            )
+            seen = self.excess.setdefault(key, collections.deque(maxlen=WINDOW))
+            seen.append(1000 * seconds / cost_at(self.costs, rows))
+            if len(seen) >= 3:
+                self.factor[key] = median_floor(seen)
+        if widths.stats is not None:
+            self.gains = tuple(gains(widths.stats, len(self.gains)))
         return self.block * best_width(size, self.block, self.cost, self.gains)
 
 

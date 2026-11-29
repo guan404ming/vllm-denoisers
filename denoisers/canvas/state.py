@@ -14,6 +14,8 @@ class CanvasState:
         device: torch.device,
         hidden_size: int | None = None,
         levels: int = 1,
+        chains: int = 1,
+        cells: int = 1,
     ):
         self.block_length = block_length
         self.mask_id = mask_id
@@ -34,7 +36,13 @@ class CanvasState:
         self.prefilling = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
         self.committing = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
         self.mode = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
-        self.guess = torch.full(shape, mask_id, dtype=torch.int64, device=device)
+        self.back = torch.zeros(max_num_reqs, cells, dtype=torch.int64, device=device)
+        span = torch.arange(1 << (cells - 1).bit_length(), device=device)
+        self.plain = ((2 << span) - 1).int().repeat(cells, 1)
+        self.bits = self.plain.repeat(max_num_reqs, 1, 1)
+        self.place = torch.zeros(max_num_reqs, cells, cells, dtype=torch.int64, device=device)
+        guesses = (max_num_reqs, levels + 1, chains, block_length)
+        self.guess = torch.full(guesses, mask_id, dtype=torch.int64, device=device)
         deep = (max_num_reqs, levels, block_length)
         self.fill = torch.full(deep, mask_id, dtype=torch.int64, device=device)
         self.ahead = torch.full(deep, mask_id, dtype=torch.int64, device=device)
@@ -63,6 +71,9 @@ class CanvasState:
         self.prefilling[slot] = True
         self.committing[slot] = False
         self.mode[slot] = 0
+        self.back[slot] = 0
+        self.bits[slot] = self.plain
+        self.place[slot] = 0
         self.ahead[slot] = self.mask_id
         self.ahead_step[slot] = 0
         self.ahead_done[slot] = False

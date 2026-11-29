@@ -317,10 +317,24 @@ def test_aligned_speculation_keeps_one_width():
     assert not hasattr(hf_config, "speculate_widths")
 
 
-def test_elastic_width_follows_measured_gains_and_step_time(monkeypatch):
+@pytest.mark.parametrize(("tokens", "seqs", "count"), [(12, 1, 12), (12, 2, 6), (64, 1, 16)])
+def test_speculation_widens_to_fill_the_batch_budget(tokens, seqs, count):
+    config, hf_config = make_config()
+    config.diffusion_config = None
+    config.attention_config = SimpleNamespace(backend=None, flash_attn_version=None)
+    config.scheduler_config.max_num_batched_tokens = tokens * BLOCK
+    config.scheduler_config.max_num_seqs = seqs
+    config.scheduler_config.scheduler_cls = "aligned"
+    hf_config.kv_policy, hf_config.speculate = None, True
+    verify_block_diffusion(config, hf_config, "test")
+    assert config.diffusion_config.canvas_length == count * BLOCK
+    assert config.scheduler_config.max_num_seqs == seqs
+
+
+def test_elastic_width_follows_hit_rates_and_step_time(monkeypatch):
     monkeypatch.setattr(DiffusionScheduler, "__init__", lambda self, vllm_config: None)
     monkeypatch.setattr(widths, "periods", collections.deque([(1, BLOCK, 9.0)]))
-    monkeypatch.setattr(widths, "gains", np.ones((2, 5)))
+    monkeypatch.setattr(widths, "stats", np.ones((2, 6)))
     config, hf_config = make_config()
     config.diffusion_config.canvas_length = 4 * BLOCK
     config.model_config.hf_config = hf_config
@@ -335,14 +349,14 @@ def test_elastic_width_follows_measured_gains_and_step_time(monkeypatch):
     ]
     scheduler = ElasticScheduler(vllm_config=config)
     assert scheduler.dynamic_sd_lookup is scheduler
-    assert widths.gains is None and not widths.periods
+    assert widths.stats is None and not widths.periods
     assert scheduler[64] == 4 * BLOCK
-    gains = np.zeros((2, 5))
-    gains[0, 1:], gains[1, 1:] = [1000, 1680, 1850, 2030], 1000
-    monkeypatch.setattr(widths, "gains", gains)
+    stats = np.zeros((2, 6))
+    stats[:, :2], stats[0, 2:4], stats[1, 4:] = 1e6, [0.68e6, 0.2e6], [1e6, 0.8e6]
+    monkeypatch.setattr(widths, "stats", stats)
     assert [scheduler[size] for size in (1, 8, 64)] == [4 * BLOCK, 2 * BLOCK, BLOCK]
     widths.periods.extend([(8, 128, 2 * 6.7e-3)] * 3)
-    assert scheduler[8] == 3 * BLOCK
+    assert scheduler[8] == 4 * BLOCK
 
 
 def test_elastic_keeps_the_widest_canvas_without_probed_costs(monkeypatch):
