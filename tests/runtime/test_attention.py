@@ -5,31 +5,48 @@ pytest.importorskip("vllm")
 
 from vllm.vllm_flash_attn import flash_attn_varlen_func
 
+from denoisers.canvas.speculate import MAX_LEVELS, describe, encode, wiring
 from denoisers.runtime.attention import tree_mask
 
-BLOCK, PAGE, HEADS, KV_HEADS, DIM = 4, 16, 8, 2, 128
+BLOCK, PAGE, HEADS, KV_HEADS, DIM, SPAN = 4, 16, 8, 2, 128, 16
 
 
 def allowed(code: int, ctx: int, length: int) -> torch.Tensor:
     query = torch.arange(length)[:, None]
     key = torch.arange(ctx + length)[None, :]
-    span = code * BLOCK
-    fills = span - BLOCK
     low = (ctx + query) - (ctx + query) % BLOCK
-    if span < 1:
-        return (key < low + BLOCK) | (span + BLOCK < 1)
-    own = (key >= low) & (key < low + BLOCK)
-    chain = (2 * query < fills) & (key < low)
-    tail = (2 * query >= fills) & (query < fills + BLOCK) & (2 * key < 2 * low - fills)
-    return (key < ctx) | own | chain | tail
+    if code < 1:
+        return (key < low + BLOCK) | (code < 0)
+    cells = length // BLOCK
+    fill = describe(torch.tensor([code]), cells, MAX_LEVELS)[2][0].tolist()
+    order = [c for c in range(cells) if fill[c]] + [c for c in range(cells) if not fill[c]]
+    seen = torch.zeros(cells, cells, dtype=torch.bool)
+    for cell in range(cells):
+        for other in range(cell + 1):
+            seen[cell, order.index(other)] = other == cell or fill[other]
+    slot = ((key - ctx) // BLOCK).clamp(0, cells - 1)
+    return (key < ctx) | seen[query // BLOCK, slot]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_tree_mask_matches_masked_dense_attention():
     gen = torch.Generator().manual_seed(0)
-    codes = [3, 2, 1, 0, -1]
-    lengths = [3 * BLOCK, 2 * BLOCK, 2 * BLOCK, 2 * BLOCK, 6 * BLOCK]
+    codes = [
+        encode(1, [1, 0]),
+        encode(2, [0, 1, 2]),
+        encode(3, [1, 0, 0, 1]),
+        encode(0, [2]),
+        encode(2, [0, 1, 0], True),
+        0,
+        0,
+        -1,
+    ]
+    lengths = [n * BLOCK for n in (4, 8, 9, 3, 5, 2, 20, 20)]
+    code = torch.tensor(codes)
+    count = (torch.tensor(lengths) // BLOCK).clamp(max=SPAN) - 1
+    bits = wiring(code, describe(code, SPAN, MAX_LEVELS))[1][torch.arange(len(codes)), count]
     ctxs = [BLOCK * int(n) for n in torch.randint(1, 6, (len(codes),), generator=gen)]
+    ctxs[-2] += 1
     seqs = [ctx + length for ctx, length in zip(ctxs, lengths)]
     pages = [-(-seq // PAGE) for seq in seqs]
     order = torch.randperm(sum(pages), generator=gen)
@@ -55,8 +72,11 @@ def test_tree_mask_matches_masked_dense_attention():
         causal=False,
         block_table=table,
         fa_version=4,
-        mask_mod=tree_mask(BLOCK),
-        aux_tensors=[torch.tensor(codes, dtype=torch.int32, device="cuda")],
+        mask_mod=tree_mask(BLOCK, SPAN),
+        aux_tensors=[
+            torch.tensor(codes, dtype=torch.int32, device="cuda"),
+            bits.cuda().view(-1),
+        ],
     )
     for row, (code, ctx, length) in enumerate(zip(codes, ctxs, lengths)):
         keys = torch.arange(ctx + length, device="cuda")

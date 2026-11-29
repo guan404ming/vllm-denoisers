@@ -10,9 +10,10 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 
-from denoisers.canvas.speculate import layout
+from denoisers.canvas.speculate import MAX_LEVELS
 from denoisers.canvas.state import CanvasState
 from denoisers.policies import feedback, kv
+from denoisers.runtime.attention import TreeFlashAttentionImpl
 from denoisers.runtime.batch import (
     finished_prefills,
     free_ranges,
@@ -60,8 +61,11 @@ class BlockDiffusionModelState(ModelState):
         self.causal_prefill = policy.causal_prefill
         self.ranged = ranged(vllm_config.attention_config.backend, policy, model)
         self.speculative = getattr(hf_config, "speculate", False)
-        self._offsets = layout(1, device)[1] * hf_config.canvas_length
-        self._offset_batch = self._offset = None
+        self.cells = 1
+        if self.speculative:
+            self.cells = vllm_config.diffusion_config.canvas_length // hf_config.canvas_length
+        levels = min(MAX_LEVELS, max(1, (self.cells - 1) // 2))
+        self._offset_batch = self._offset = self._place = None
         name = getattr(hf_config, "feedback_policy", None)
         self.feedback = None
         if name is not None:
@@ -73,6 +77,9 @@ class BlockDiffusionModelState(ModelState):
             hf_config.mask_token_id,
             device,
             hidden_size=hidden_size,
+            levels=levels,
+            chains=max(1, min(self.cells - 2, hf_config.canvas_length - 1)),
+            cells=self.cells,
         )
         build = None if self.speculative else lambda cls: cls.from_config(hf_config, model)
         self.decoders = Decoders(policy, build, self.state, self.max_num_reqs)
@@ -95,6 +102,10 @@ class BlockDiffusionModelState(ModelState):
         self.max_blocks = -(-self.max_model_len // hf_config.canvas_length)
         self.num_route_blocks = self.max_num_reqs * self.max_blocks + 1
         self._causal_buf = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
+        self._mask_buf = self.state.bits[:, 0].clone()
+        for module in model.modules():
+            if isinstance(getattr(module, "impl", None), TreeFlashAttentionImpl):
+                module.impl.masks = self._mask_buf
         self._seq_lens = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
         self._positions = torch.zeros(self.max_num_tokens, dtype=torch.int64, device=device)
         self._block_ids = torch.zeros(self.max_num_tokens, dtype=torch.int64, device=device)
@@ -183,16 +194,22 @@ class BlockDiffusionModelState(ModelState):
     def _guess_offset(self, input_batch) -> torch.Tensor:
         if self._offset_batch is input_batch:
             return self._offset
-        block = self.state.block_length
-        rows = self._rows(input_batch)
-        slots = input_batch.idx_mapping[: input_batch.num_reqs]
-        local = (
-            torch.arange(input_batch.num_tokens, device=self.device)
-            - input_batch.query_start_loc[rows]
+        num_reqs, block, cells = input_batch.num_reqs, self.state.block_length, self.cells
+        starts = input_batch.query_start_loc_np[: num_reqs + 1]
+        rows = np.repeat(np.arange(num_reqs), np.diff(starts))
+        cell = np.minimum((np.arange(rows.size) - starts[rows]) // block, cells - 1)
+        count = (
+            np.clip(np.diff(input_batch.cu_num_logits_np[: num_reqs + 1]) // block, 1, cells) - 1
         )
-        cell = (local // block).clamp(max=self._offsets.shape[1] - 1)
+        slot = input_batch.idx_mapping_np[:num_reqs] * cells + count
+        index = np.concatenate([slot[rows] - count[rows] + cell, slot[rows] * cells + cell, slot])
+        back, place, bits = async_tensor_h2d(index, device=self.device).split(
+            [rows.size, rows.size, num_reqs]
+        )
         self._offset_batch = input_batch
-        self._offset = self._offsets[self.state.mode[slots][rows].long(), cell]
+        self._offset = self.state.back.view(-1)[back]
+        self._place = self.state.place.view(-1)[place]
+        self._mask_buf[:num_reqs].copy_(self.state.bits.flatten(0, 1)[bits])
         return self._offset
 
     def _set_blocks(self, ids: torch.Tensor) -> None:
@@ -315,7 +332,8 @@ class BlockDiffusionModelState(ModelState):
             shifted |= self._pruned(input_batch)[rows]
         positions = self._positions[:num_tokens]
         if self._wide(input_batch):
-            positions = positions + self._guess_offset(input_batch)
+            positions = positions + self._guess_offset(input_batch) + self._place
+            shifted |= self._place != 0
         for group, table in enumerate(block_tables):
             size = kv_cache_config.kv_cache_groups[group].kv_cache_spec.block_size
             slots = table[rows, positions // size] * size + positions % size
@@ -413,7 +431,7 @@ class BlockDiffusionModelState(ModelState):
             causal = causal | self.state.committing[slots]
         if self.speculative:
             wide = self._num_logits(input_batch) > self.state.block_length
-            causal = torch.where(wide, 2 * self.state.mode[slots] - 1, 0).clamp(min=0)
+            causal = torch.where(wide, self.state.mode[slots], 0)
             if not self.causal_prefill:
                 long = query_lens(input_batch) > self.state.block_length
                 causal = torch.where(self.state.prefilling[slots] & long, -1, causal)

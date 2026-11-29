@@ -5,6 +5,7 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from denoisers.canvas.speculate import MAX_CHAIN
 from denoisers.models.common.config import DecodeConfig
 from denoisers.policies import decode, feedback, kv
 from denoisers.scheduler import select_scheduler
@@ -56,7 +57,12 @@ def speculation_width(vllm_config, hf_config, policy, name: str) -> int:
         raise ValueError(f"{name} speculate needs --attention-backend FLASH_ATTN on FA4.")
     attention.backend = AttentionBackendEnum.FLASH_ATTN
     attention.flash_attn_version = 4
-    return canvas * (4 if policy.causal_prefill and not policy.shifted else 2)
+    if not policy.causal_prefill or policy.shifted:
+        return canvas * 2
+    blocks = getattr(hf_config, "speculate_width", 4)
+    if not 2 <= blocks <= MAX_CHAIN + 1:
+        raise ValueError(f"{name} speculate_width must be between 2 and {MAX_CHAIN + 1}.")
+    return canvas * blocks
 
 
 def verify_block_diffusion(vllm_config, hf_config, name: str) -> None:

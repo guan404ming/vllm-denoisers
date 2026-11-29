@@ -26,7 +26,7 @@ A request can select a registered policy by name. The policy must match the atte
 
 ## Speculative decoding
 
-Speculation verifies the next denoising step and bets on the next block in the same forward. To turn it on, set `speculate` in `--hf-overrides`:
+Speculation verifies guessed denoising steps and bets on the next blocks in the same forward. To turn it on, set `speculate` in `--hf-overrides`:
 
 ```bash
 vllm serve <model> --hf-overrides '{"speculate":true}'
@@ -37,6 +37,7 @@ vllm serve <model> --hf-overrides '{"speculate":true}'
 - The plugin runs speculation on `FLASH_ATTN` with FlashAttention 4.
 - Requests keep the default policy. The plugin ignores a per-request `decode_policy` and logs a warning.
 - The `elastic` scheduler picks the width at each step. See [Request scheduling](request-scheduling.md#choose-a-scheduler).
+- `speculate_width` sets the widest canvas in blocks, from 2 to 16 (default 4). The plugin fills the extra blocks with step guesses and next-block bets, ranked by their measured hit rates. Shifted policies and policies without causal prefill use 2 blocks.
 
 ## Position selection
 

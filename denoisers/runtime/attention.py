@@ -16,29 +16,23 @@ from vllm.vllm_flash_attn.cute.utils import scalar_to_ssa
 
 
 @functools.cache
-def tree_mask(block: int):
-    @cute.jit
-    def load_span(aux_tensors, batch_idx):
-        return scalar_to_ssa(aux_tensors[0][batch_idx[0]] * Int32(block), Int32)
-
+def tree_mask(block: int, span: int):
     @cute.jit
     def mask_mod(batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
-        ctx = scalar_to_ssa(seqlen_info.seqlen_k - seqlen_info.seqlen_q, Int32)
-        size = scalar_to_ssa(Int32(block), Int32)
-        one = scalar_to_ssa(Int32(1), Int32)
-        span = load_span(aux_tensors, batch_idx)
-        fills = span - size
-        low = q_idx + ctx - (q_idx + ctx) % size
-        own = (kv_idx >= low) & (kv_idx < low + size)
-        chain = (q_idx + q_idx < fills) & (kv_idx < low)
-        tail = (
-            (q_idx + q_idx >= fills)
-            & (q_idx < fills + size)
-            & (kv_idx + kv_idx < low + low - fills)
+        row, query, kv = batch_idx[0], q_idx[0], kv_idx[0]
+        kind = aux_tensors[0][row]
+        ctx = seqlen_info.seqlen_k - seqlen_info.seqlen_q
+        at = query + ctx
+        flat = (kv - at + at % Int32(block) - Int32(block)) >> Int32(31)
+        bits = aux_tensors[1][row * Int32(span) + ((query // Int32(block)) & Int32(span - 1))]
+        key = kv - ctx
+        slot = key // Int32(block)
+        tree = ((bits >> (slot & Int32(31))) & ((slot - Int32(span)) >> Int32(31))) | (
+            key >> Int32(31)
         )
-        tree = (kv_idx < ctx) | own | chain | tail
-        flat = kv_idx < low + size
-        return ((span >= one) & tree) | ((span < one) & flat) | (span + size < one)
+        below, above = kind >> Int32(31), (Int32(0) - kind) >> Int32(31)
+        allowed = below | (above & tree) | ((Int32(-1) - (below | above)) & flat)
+        return scalar_to_ssa(allowed & Int32(1), Int32) == scalar_to_ssa(Int32(1), Int32)
 
     return mask_mod
 
@@ -62,6 +56,7 @@ class TreeFlashAttentionImpl(FlashAttentionImpl):
         config = get_current_vllm_config_or_none()
         hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)
         self.block = hf_config.canvas_length if getattr(hf_config, "speculate", False) else 0
+        self.masks = None
 
     def forward(self, layer, query, key, value, kv_cache, attn_metadata, output, *args, **kwargs):
         if (
@@ -93,8 +88,8 @@ class TreeFlashAttentionImpl(FlashAttentionImpl):
             block_table=attn_metadata.block_table,
             fa_version=4,
             s_aux=self.sinks,
-            mask_mod=tree_mask(self.block),
-            aux_tensors=[attn_metadata.causal],
+            mask_mod=tree_mask(self.block, self.masks.shape[1]),
+            aux_tensors=[attn_metadata.causal, self.masks.view(-1)],
         )
         return output
 

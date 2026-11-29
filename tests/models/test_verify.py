@@ -317,6 +317,17 @@ def test_aligned_speculation_keeps_one_width():
     assert not hasattr(hf_config, "speculate_widths")
 
 
+def test_speculate_width_sets_the_widest_canvas():
+    config, hf_config = make_config()
+    config.diffusion_config = None
+    config.attention_config = SimpleNamespace(backend=None, flash_attn_version=None)
+    config.scheduler_config.max_num_batched_tokens = 12 * BLOCK
+    config.scheduler_config.scheduler_cls = "aligned"
+    hf_config.kv_policy, hf_config.speculate, hf_config.speculate_width = None, True, 12
+    verify_block_diffusion(config, hf_config, "test")
+    assert config.diffusion_config.canvas_length == 12 * BLOCK
+
+
 def test_elastic_width_follows_measured_gains_and_step_time(monkeypatch):
     monkeypatch.setattr(DiffusionScheduler, "__init__", lambda self, vllm_config: None)
     monkeypatch.setattr(widths, "periods", collections.deque([(1, BLOCK, 9.0)]))
@@ -359,6 +370,8 @@ def test_elastic_keeps_the_widest_canvas_without_probed_costs(monkeypatch):
         {"decode_policy": "nemotron_diffusion"},
         {"decode_policy": "indel"},
         {"backend": AttentionBackendEnum.TRITON_ATTN},
+        {"speculate_width": 1},
+        {"speculate_width": 17},
     ],
 )
 def test_speculate_rejects_what_the_tree_cannot_verify(change):
