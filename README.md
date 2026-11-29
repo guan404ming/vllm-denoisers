@@ -86,11 +86,12 @@ Follows [Semantic Versioning](https://semver.org/) with upstream tracking:
 
 Example: `0.34.2` = vLLM 0.34 + 2 vllm-denoisers patch releases
 
+## Papers
+
+- [NeurIPS 2026 DiffuLM] [Efficient Diffusion Language Model Serving beyond Autoregressive Assumptions](https://openreview.net/forum?id=468jKk8uHD) ([PDF](papers/neurips2026-diffulm-efficient-dlm-serving.pdf))
+
 ## Contributing
 
 We welcome and value any contributions and collaborations.
 Please check out the [Developer Guide](https://guan404ming.github.io/vllm-denoisers/contributor-guide/) for the runtime architecture, extension points, and testing.
-
-## Contact Us
-
 For technical questions and feature requests, please use GitHub [Issues](https://github.com/guan404ming/vllm-denoisers/issues).
