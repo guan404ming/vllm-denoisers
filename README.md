@@ -88,7 +88,7 @@ Example: `0.34.2` = vLLM 0.34 + 2 vllm-denoisers patch releases
 
 ## Papers
 
-- [NeurIPS 2026 DiffuLM] [Efficient Diffusion Language Model Serving beyond Autoregressive Assumptions](https://openreview.net/forum?id=468jKk8uHD) ([PDF](papers/efficient-dlm-serving-diffulm-2026.pdf))
+- [NeurIPS 2026 DiffuLM] [Efficient Diffusion Language Model Serving beyond Autoregressive Assumptions](https://openreview.net/forum?id=468jKk8uHD) ([PDF](papers/%5BNeurIPS%2026%27%20DiffuLM%5D%20Efficient_DLM_Serving.pdf))
 
 ## Contributing
 
