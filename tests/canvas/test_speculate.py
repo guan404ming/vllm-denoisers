@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from denoisers.canvas.speculate import MAX_LEVELS, describe, encode, settle, shapes, wiring
+from denoisers.canvas.speculate import MAX_LEVELS, describe, encode, gains, settle, shapes, wiring
 from denoisers.canvas.state import CanvasState
 from denoisers.policies.decode.dream import Dream
 from denoisers.policies.decode.fast_dllm import FastDLLM
@@ -149,6 +149,13 @@ def test_finished_aheads_commit_with_the_canvas():
 
 def test_untried_layouts_keep_the_next_block():
     assert shapes(np.zeros((2, 6)), 4) == (encode(1, [1, 0]), encode(1, [0, 2], True))
+
+
+def test_gains_count_measured_rates_of_the_layout_at_each_width():
+    stats = np.zeros((2, 6))
+    assert gains(stats, 4) == [1, 2, 2, 3]
+    stats[0, :2], stats[0, 2:4] = 100, [50, 0]
+    assert gains(stats, 2) == [1, 1.5]
 
 
 def test_wider_layouts_need_fewer_forwards():

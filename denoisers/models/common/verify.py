@@ -59,10 +59,9 @@ def speculation_width(vllm_config, hf_config, policy, name: str) -> int:
     attention.flash_attn_version = 4
     if not policy.causal_prefill or policy.shifted:
         return canvas * 2
-    blocks = getattr(hf_config, "speculate_width", 4)
-    if not 2 <= blocks <= MAX_CHAIN + 1:
-        raise ValueError(f"{name} speculate_width must be between 2 and {MAX_CHAIN + 1}.")
-    return canvas * blocks
+    scheduler = vllm_config.scheduler_config
+    fit = scheduler.max_num_batched_tokens // (scheduler.max_num_seqs * canvas)
+    return canvas * min(MAX_CHAIN + 1, max(2, fit))
 
 
 def verify_block_diffusion(vllm_config, hf_config, name: str) -> None:

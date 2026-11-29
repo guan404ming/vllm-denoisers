@@ -4,21 +4,12 @@ import statistics
 
 CONFIDENCE = math.log(20)
 
-gains = None
+stats = None
 periods: collections.deque = collections.deque(maxlen=1024)
 
 
 def bucket(rows: float) -> int:
     return round(2 * math.log2(rows))
-
-
-def gain_bound(advance: float, forwards: float, width: int) -> float:
-    if width == 1:
-        return 1.0
-    if forwards <= 0:
-        return float(width)
-    slack = (width - 1) * math.sqrt(CONFIDENCE / (2 * forwards))
-    return min(float(width), advance / forwards + slack)
 
 
 def median_floor(samples) -> float:

@@ -77,18 +77,34 @@ def wiring(code: torch.Tensor, layout: tuple) -> tuple[torch.Tensor, torch.Tenso
     return place, bits.int()
 
 
-def bound(hits: np.ndarray, tries: np.ndarray) -> np.ndarray:
+def bound(hits: np.ndarray, tries: np.ndarray, confidence: float = CONFIDENCE) -> np.ndarray:
     seen = np.maximum(tries, 1e-9)
-    return np.where(tries > 0, np.minimum(1.0, hits / seen + np.sqrt(CONFIDENCE / (2 * seen))), 1.0)
+    return np.where(tries > 0, np.minimum(1.0, hits / seen + np.sqrt(confidence / (2 * seen))), 1.0)
 
 
-def allocate(width: int, values: np.ndarray, useful: np.ndarray, open_: bool) -> int:
+def rates(stats: np.ndarray, confidence: float = CONFIDENCE) -> tuple[np.ndarray, np.ndarray]:
+    chains = (stats.shape[1] - 2) // 2
+    useful = bound(stats[1:, -2] - stats[1:, -1], stats[1:, -2], confidence)
+    values = bound(stats[:, chains : 2 * chains], stats[:, :chains], confidence).cumprod(1)
+    values[1:] *= useful[:, None]
+    return values, useful
+
+
+def allocate(
+    width: int,
+    values: np.ndarray,
+    useful: np.ndarray,
+    open_: bool,
+    worth: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[int, list[float]]:
     levels, chains = len(useful), values.shape[1]
-    taken, depth, used, heap = [0] * (levels + 1), 0, 1, []
+    values, useful = values.tolist(), useful.tolist()
+    worth_values, worth_useful = [part.tolist() for part in worth] if worth else (None, None)
+    taken, depth, used, heap, gain = [0] * (levels + 1), 0, 1, [], [1.0]
 
     def offer(level: int) -> None:
         if taken[level] < chains and (level or open_):
-            heapq.heappush(heap, (-values[level, taken[level]], 0, level))
+            heapq.heappush(heap, (-values[level][taken[level]], 0, level))
 
     offer(0)
     heapq.heappush(heap, (-np.inf, 1, 0))
@@ -97,6 +113,14 @@ def allocate(width: int, values: np.ndarray, useful: np.ndarray, open_: bool) ->
         cost = 1 + group - (group and not open_ and not depth and width > 2)
         if used + cost > width:
             continue
+        if worth:
+            if cost > 1:
+                fill = min((item for item in heap if not item[1]), default=None)
+                gain.append(gain[-1] + (worth_values[fill[2]][taken[fill[2]]] if fill else 0.0))
+            gain.append(
+                gain[used - 1]
+                + (worth_useful[level] if group else worth_values[level][taken[level]])
+            )
         used += cost
         if group:
             depth += 1
@@ -105,15 +129,17 @@ def allocate(width: int, values: np.ndarray, useful: np.ndarray, open_: bool) ->
         else:
             taken[level] += 1
         offer(depth if group else level)
-    return encode(depth, taken, depth > 0 and not open_) if depth or taken[0] else 0
+    code = encode(depth, taken, depth > 0 and not open_) if depth or taken[0] else 0
+    return code, gain + gain[-1:] * (width - len(gain))
 
 
 def shapes(stats: np.ndarray, width: int) -> tuple[int, int]:
-    chains = (stats.shape[1] - 2) // 2
-    useful = bound(stats[1:, -2] - stats[1:, -1], stats[1:, -2])
-    values = bound(stats[:, chains : 2 * chains], stats[:, :chains]).cumprod(1)
-    values[1:] *= useful[:, None]
-    return allocate(width, values, useful, True), allocate(width, values, useful, False)
+    values, useful = rates(stats)
+    return allocate(width, values, useful, True)[0], allocate(width, values, useful, False)[0]
+
+
+def gains(stats: np.ndarray, width: int) -> list[float]:
+    return allocate(width, *rates(stats), True, rates(stats, 0.0))[1]
 
 
 @functools.cache

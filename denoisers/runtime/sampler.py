@@ -129,8 +129,6 @@ class BlockDiffusionSampler(CanvasSampler):
         self._cell_need_host = torch.zeros(cells, dtype=torch.int32, pin_memory=True)
         self._stats = torch.zeros(levels + 1, 2 * chains + 2, device=device)
         self._stats_host = torch.zeros(levels + 1, 2 * chains + 2, pin_memory=True)
-        self._gain = torch.zeros(2, self._width + 1, device=device)
-        self._gain_host = torch.zeros(2, self._width + 1, pin_memory=True)
         self._then, self._spent = 0.0, None
         self._replay = self._settle
         if speculate and device.type == "cuda":
@@ -552,12 +550,9 @@ class BlockDiffusionSampler(CanvasSampler):
 
     def _settle(self, rows, slots, packed, scores, tokens, seed):
         state = self.state
-        row_sampled, row_num_sampled, drafts, advanced, stats = settle(
+        row_sampled, row_num_sampled, drafts, _, stats = settle(
             state, slots, packed, scores, tokens, self.policy, seed
         )
-        level = packed[0]
-        self._gain[0].index_add_(0, level, advanced.float())
-        self._gain[1].index_add_(0, level, torch.ones_like(level, dtype=torch.float32))
         self._stats += stats.sum(0)
         self._need[slots] = (state.canvas[slots] == state.mask_id).sum(1, dtype=torch.int32)
         self._cell_need[slots] = (drafts.view(len(slots), self._width, -1) == state.mask_id).sum(
@@ -581,12 +576,10 @@ class BlockDiffusionSampler(CanvasSampler):
         full = not sparse or self.decoders.default.dense_scores or want_logprobs
         if self.speculative:
             self._spent = (len(rows_np), int(widths_np.sum()))
-            if widths.gains is None:
-                self._gain.zero_()
-                self._gain_host.zero_()
+            if widths.stats is None:
                 self._stats.zero_()
                 self._stats_host.zero_()
-                widths.gains = self._gain_host.numpy()
+                widths.stats = self._stats_host.numpy()
         if 2 * len(rows_np) * block > self._budget:
             self._budget = self._budget_tokens(device)
         per_chunk = max(1, self._budget // block)
@@ -610,8 +603,6 @@ class BlockDiffusionSampler(CanvasSampler):
         self._need_host.copy_(self._need, non_blocking=True)
         self._commit_host.copy_(self.state.committing, non_blocking=True)
         if self.speculative:
-            self._gain.mul_(DECAY)
-            self._gain_host.copy_(self._gain, non_blocking=True)
             self._stats.mul_(DECAY)
             self._stats_host.copy_(self._stats, non_blocking=True)
             self._mode_host.copy_(self.state.mode, non_blocking=True)
